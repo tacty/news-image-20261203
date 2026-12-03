@@ -29,6 +29,7 @@ import os
 import shutil
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 BYTE_CAP = 1_048_576            # gate limit: 1 MiB
@@ -55,6 +56,33 @@ def png_dimensions(blob):
     return struct.unpack(">II", blob[16:24])
 
 
+def verify_chunk_chain(blob):
+    """Walk the PNG chunk chain: every chunk must tile the file exactly,
+    carry a valid CRC32 over its type+data, and end with IEND. The gate
+    only accepts a whole image, so a corrupt middle chunk is fatal here
+    rather than in front of the judge."""
+    pos = len(PNG_MAGIC)
+    seen = []
+    while pos < len(blob):
+        if pos + 8 > len(blob):
+            die("chunk header runs past the end of the file")
+        length, ctype = struct.unpack(">I4s", blob[pos:pos + 8])
+        end = pos + 8 + length + 4
+        if end > len(blob):
+            die(f"chunk {ctype!r} runs past the end of the file")
+        stored_crc, = struct.unpack(">I", blob[end - 4:end])
+        if zlib.crc32(blob[pos + 4:end - 4]) & 0xFFFFFFFF != stored_crc:
+            die(f"chunk {ctype!r} has a bad CRC32")
+        seen.append(ctype)
+        pos = end
+        if ctype == b"IEND":
+            break
+    if pos != len(blob) or not seen or seen[-1] != b"IEND":
+        die("chunk chain does not end cleanly at IEND")
+    if seen[0] != b"IHDR" or b"IDAT" not in seen:
+        die("chunk chain is missing IHDR or IDAT")
+
+
 def validate_page(path):
     """Check the bundled page against every gate limit; return its size."""
     blob = path.read_bytes()
@@ -64,6 +92,7 @@ def validate_page(path):
         die(f"page is {len(blob)} bytes, over the 1 MiB gate limit")
     if not blob.endswith(PNG_TRAILER):
         die("page is truncated: the IEND chunk is missing")
+    verify_chunk_chain(blob)
     width, height = png_dimensions(blob)
     if (width, height) != (SIDE_CAP, SIDE_CAP):
         die(f"page must be exactly 1024x1024, got {width}x{height}")
